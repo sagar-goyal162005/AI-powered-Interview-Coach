@@ -34,19 +34,42 @@ def _normalize_text(text: str) -> str:
 
 
 def _extract_text_pdf(path: str) -> tuple[str, ExtractMeta]:
-    try:
-        import pdfplumber  # type: ignore
-    except Exception as exc:  # pragma: no cover
-        raise RuntimeError("Missing dependency: pdfplumber. Install it to analyze PDFs.") from exc
-
     text_parts: list[str] = []
     pages = 0
-    with pdfplumber.open(path) as pdf:
-        pages = len(pdf.pages)
-        for page in pdf.pages:
-            page_text = page.extract_text() or ""
-            if page_text:
-                text_parts.append(page_text)
+
+    try:
+        import pdfplumber  # type: ignore
+
+        with pdfplumber.open(path) as pdf:
+            pages = len(pdf.pages)
+            for page in pdf.pages:
+                page_text = page.extract_text() or ""
+                if page_text:
+                    text_parts.append(page_text)
+    except ImportError:
+        try:
+            from pypdf import PdfReader  # type: ignore
+
+            reader = PdfReader(path)
+            pages = len(reader.pages)
+            for page in reader.pages:
+                page_text = page.extract_text() or ""
+                if page_text:
+                    text_parts.append(page_text)
+        except ImportError as exc:
+            try:
+                import pymupdf  # type: ignore
+
+                with pymupdf.open(path) as doc:
+                    pages = len(doc)
+                    for page in doc:
+                        page_text = page.get_text() or ""
+                        if page_text:
+                            text_parts.append(page_text)
+            except ImportError:
+                raise RuntimeError(
+                    "Missing dependency: pdfplumber (or pypdf/pymupdf). Install pdfplumber to analyze PDFs."
+                ) from exc
 
     text = _normalize_text("\n\n".join(text_parts))
     meta = ExtractMeta(file_ext=".pdf", size_bytes=os.path.getsize(path), pages=pages)

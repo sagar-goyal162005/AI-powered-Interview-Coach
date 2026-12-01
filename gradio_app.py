@@ -39,7 +39,8 @@ from c10_evaluator import (
 )
 from app import app as flask_app
 import tempfile
-from ats_checker import analyze_resume_file
+import re
+from ats_checker import analyze_resume_file, extract_resume_text
 
 # Preloaded test cases from test_dataset.json
 BASE_DIR = Path(__file__).resolve().parent
@@ -288,38 +289,107 @@ def load_matrix_table():
     except Exception as e:
         return f"Error reading matrix: {e}"
 
-def run_ats_scan(resume_text, job_desc):
-    if not resume_text.strip():
-        return "⚠️ Please paste resume text to scan.", "0%", "No text provided."
-    
-    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tmp:
-        tmp.write(resume_text)
-        tmp_path = tmp.name
+def _compute_jd_keyword_match(resume_text: str, job_desc: str) -> dict:
+    """Compare technical keywords from job description against extracted resume text."""
+    jd_clean = (job_desc or "").strip()
+    if not jd_clean:
+        return {"total": 0, "matched": [], "missing": [], "percent": 0}
 
+    stopwords = {
+        "and", "the", "with", "for", "from", "into", "that", "this", "your", "have",
+        "will", "are", "our", "strong", "expertise", "experience", "knowledge",
+        "skills", "using", "such", "able", "work", "team", "role", "good", "must"
+    }
+    raw_tokens = re.split(r"[,;/|\n]+|\s+", jd_clean)
+    keywords = []
+    seen = set()
+    for tok in raw_tokens:
+        cleaned = tok.strip().strip(".:()[]{}\"'")
+        low = cleaned.lower()
+        if not cleaned or len(cleaned) < 2 or low in stopwords or low in seen:
+            continue
+        seen.add(low)
+        keywords.append(cleaned)
+
+    resume_low = (resume_text or "").lower()
+    matched = [kw for kw in keywords if re.search(rf"(?<!\w){re.escape(kw.lower())}(?!\w)", resume_low)]
+    missing = [kw for kw in keywords if kw not in matched]
+    pct = round(100.0 * len(matched) / len(keywords)) if keywords else 0
+    return {"total": len(keywords), "matched": matched, "missing": missing, "percent": pct}
+
+
+def run_ats_scan(resume_file, resume_text, job_desc):
+    file_path = None
+    if resume_file is not None:
+        file_path = resume_file if isinstance(resume_file, str) else getattr(resume_file, "name", None)
+
+    has_file = bool(file_path and os.path.exists(file_path))
+    has_text = bool((resume_text or "").strip())
+
+    if not has_file and not has_text:
+        return (
+            "⚠️ Please upload a resume file (.pdf, .docx, .txt) or paste resume text to scan.",
+            "0%",
+            "No resume file or text provided."
+        )
+
+    tmp_path = None
     try:
-        res = analyze_resume_file(tmp_path, "resume.txt")
+        if has_file:
+            target_path = file_path
+            target_name = os.path.basename(file_path)
+        else:
+            with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tmp:
+                tmp.write(resume_text)
+                tmp_path = tmp.name
+            target_path = tmp_path
+            target_name = "pasted_resume.txt"
+
+        res = analyze_resume_file(target_path, target_name)
+        extracted_text, _ = extract_resume_text(target_path, target_name)
+
         score = res.get("score", 0)
         issues = res.get("issues", 0)
         groups = res.get("groups", [])
-        
-        md_lines = [f"**Overall ATS Compatibility Score: {score}/100** ({issues} issues detected)\n"]
+        meta = res.get("meta", {})
+
+        source_label = f"`{target_name}`" if has_file else "Pasted Plain Text"
+        meta_parts = [f"Source: {source_label}", f"Words: `{meta.get('word_count', 0)}`"]
+        if meta.get("pages") is not None:
+            meta_parts.append(f"Pages: `{meta.get('pages')}`")
+
+        md_lines = [
+            f"**Overall ATS Compatibility Score: {score}/100** ({issues} issues detected)",
+            " | ".join(meta_parts) + "\n"
+        ]
+
+        jd_match = _compute_jd_keyword_match(extracted_text, job_desc)
+        if jd_match["total"] > 0:
+            md_lines.append(f"### 🎯 Job Description Skill Match ({jd_match['percent']}%)")
+            matched_str = ", ".join(f"`{k}`" for k in jd_match["matched"]) if jd_match["matched"] else "None"
+            missing_str = ", ".join(f"`{k}`" for k in jd_match["missing"]) if jd_match["missing"] else "None"
+            md_lines.append(f"- ✅ **Matched Keywords ({len(jd_match['matched'])}/{jd_match['total']}):** {matched_str}")
+            md_lines.append(f"- ⚠️ **Missing Keywords:** {missing_str}\n")
+
         for g in groups:
             md_lines.append(f"### {g.get('label')} ({g.get('percent')}%)")
             for item in g.get("items", []):
                 icon = "❌" if item.get("status") == "issue" else "✅"
-                md_lines.append(f"- {icon} **{item.get('label')}**: {item.get('what', 'Looks good.')}")
+                what_msg = item.get("what") or "Looks good."
+                md_lines.append(f"- {icon} **{item.get('label')}**: {what_msg}")
                 if item.get("how"):
                     md_lines.append(f"  - *Fix:* {item.get('how')}")
-        
+
         feedback_md = "\n".join(md_lines)
-        return f"✅ ATS Analysis Complete (Score: {score}/100)", f"{score}%", feedback_md
+        return f"✅ ATS Analysis Complete — {target_name} (Score: {score}/100)", f"{score}%", feedback_md
     except Exception as e:
-        return f"Error analyzing resume: {e}", "0%", str(e)
+        return f"❌ Error analyzing resume: {e}", "0%", str(e)
     finally:
-        try:
-            os.remove(tmp_path)
-        except Exception:
-            pass
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
 
 # ==========================================
 # BUILD GRADIO BLOCKS APPLICATION
@@ -449,12 +519,19 @@ with gr.Blocks(theme=theme, title="AI-Powered Software Engineering Mock Intervie
         # TAB 3: ATS RESUME SCANNER
         with gr.Tab("📄 ATS Resume Scanner"):
             gr.Markdown("### Applicant Tracking System (ATS) Keyword & Match Analyzer")
+            gr.Markdown("Upload your resume directly (`.pdf`, `.docx`, or `.txt`) **or** paste plain text below to check ATS compatibility and skill matching.")
             with gr.Row():
                 with gr.Column():
+                    resume_file = gr.File(
+                        label="📎 Upload Resume File (PDF, DOCX, TXT)",
+                        file_types=[".pdf", ".docx", ".txt"],
+                        type="filepath",
+                        file_count="single"
+                    )
                     resume_input = gr.Textbox(
-                        label="Paste Resume Text",
-                        lines=10,
-                        placeholder="Paste your plain resume text or CV here..."
+                        label="Or Paste Resume Text",
+                        lines=8,
+                        placeholder="Paste your plain resume text or CV here (used if no file is uploaded)..."
                     )
                     jd_input = gr.Textbox(
                         label="Job Description / Target Skills",
@@ -468,9 +545,14 @@ with gr.Blocks(theme=theme, title="AI-Powered Software Engineering Mock Intervie
                     ats_score = gr.Textbox(label="ATS Match Score")
                     ats_feedback = gr.Markdown("Recommendations will appear here.")
 
+            resume_file.upload(
+                fn=run_ats_scan,
+                inputs=[resume_file, resume_input, jd_input],
+                outputs=[ats_status, ats_score, ats_feedback]
+            )
             scan_btn.click(
                 fn=run_ats_scan,
-                inputs=[resume_input, jd_input],
+                inputs=[resume_file, resume_input, jd_input],
                 outputs=[ats_status, ats_score, ats_feedback]
             )
 
@@ -504,7 +586,7 @@ with gr.Blocks(theme=theme, title="AI-Powered Software Engineering Mock Intervie
 4. **Rohit Mukhopadhyay (S24CSEU0375)** — *Testing, Validation & Documentation Lead*
    - Standardized 10-test-case empirical matrix execution across 4 prompt versions (40 live runs).
    - Input sensitivity validation across 5 controlled answer qualities.
-   - Final technical report (`CodeSync_TechnicalReport.pdf`), Milestone 2 experiment documentation (`M2_PE-B25-08_Mock Interview Question and Feedback Tool.pdf`), presentation (`AI_Software_Interview_Coach_Final_Presentation.pptx`), and verification.
+   - Final report (`AI_Software_Interview_Coach_Final_Report.docx`), presentation (`AI_Software_Interview_Coach_Final_Presentation.pptx`), and documentation.
 
 ---
 
